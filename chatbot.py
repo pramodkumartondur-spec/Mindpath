@@ -5,12 +5,14 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(ENV_PATH)
 
 MODEL = os.getenv("MINDPATH_MODEL", "gemini-3.8-flash")
+# If the main model is busy, out of free quota or renamed, these are tried in order.
+FALLBACK_MODELS = [m for m in ("gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite") if m != MODEL]
 MAX_HISTORY = 20  # number of recent messages sent to the model
 
 SYSTEM_PROMPT = """You are MindPath, a warm, friendly assistant for college students in India.
@@ -90,6 +92,21 @@ def _api_messages(history):
     return msgs
 
 
+def _explain(e: Exception) -> str:
+    """Turn an API error into a short, useful message for the user."""
+    code = getattr(e, "code", None)
+    if code == 429:
+        return "The free Gemini limit has been reached (too many requests). Please wait a minute and try again."
+    if code in (400, 401, 403):
+        return ("Gemini rejected the API key or request. Check that GEMINI_API_KEY is correct in the "
+                "Streamlit Secrets, and that the key is active in Google AI Studio.")
+    if code == 404:
+        return "The AI model name was not found. Set MINDPATH_MODEL to a current Gemini model."
+    if code in (500, 502, 503, 504):
+        return "The Gemini service is busy right now. Please try again in a moment."
+    return f"Something went wrong ({type(e).__name__}: {str(e)[:150]})."
+
+
 def stream_reply(history):
     """Yield the assistant's reply in chunks. `history` ends with the user's latest message."""
     latest = history[-1]["content"]
@@ -97,23 +114,40 @@ def stream_reply(history):
         yield CRISIS_RESPONSE
         return
     try:
-        contents = [
-            types.Content(
-                role="user" if m["role"] == "user" else "model",
-                parts=[types.Part(text=m["content"])],
-            )
-            for m in _api_messages(history)
-        ]
-        config = types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT)
-        for chunk in get_client().models.generate_content_stream(
-            model=MODEL, contents=contents, config=config
-        ):
-            if chunk.text:
-                yield chunk.text
+        client = get_client()
     except RuntimeError as e:  # missing API key
         yield str(e)
-    except Exception as e:  # network, quota, bad key, etc.
-        yield f"Sorry, I couldn't reach the AI service right now ({type(e).__name__}). Please try again."
+        return
+
+    contents = [
+        types.Content(
+            role="user" if m["role"] == "user" else "model",
+            parts=[types.Part(text=m["content"])],
+        )
+        for m in _api_messages(history)
+    ]
+    config = types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT)
+
+    last_error = None
+    for model in [MODEL] + FALLBACK_MODELS:
+        started = False
+        try:
+            for chunk in client.models.generate_content_stream(
+                model=model, contents=contents, config=config
+            ):
+                if chunk.text:
+                    started = True
+                    yield chunk.text
+            return
+        except Exception as e:
+            last_error = e
+            if started:  # reply already partly shown; don't restart it
+                yield "\n\n(The reply was cut off. Please ask again.)"
+                return
+            code = getattr(e, "code", None)
+            if code in (400, 401, 403):  # a different model won't fix a bad key
+                break
+    yield "Sorry, I couldn't get a reply. " + _explain(last_error)
 
 
 if __name__ == "__main__":
